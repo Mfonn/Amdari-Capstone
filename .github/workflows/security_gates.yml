@@ -1,0 +1,502 @@
+# SentinelPay pipeline
+#
+#   pull request:  scans -> plan (read-only role) -> policy checks. Nothing is deployed.
+#   push to main:  scans -> build, scan and sign images (publish role)
+#                  -> plan (read-only role) -> policy checks
+#                  -> WAIT FOR A HUMAN APPROVAL ("production" environment)
+#                  -> apply the exact plan that was reviewed (apply role) -> ZAP scan
+#
+# Three AWS roles, three different jobs, no stored AWS keys:
+#   AWS_PLAN_ROLE_ARN     read-only, used by pull requests and the plan job
+#   AWS_PUBLISH_ROLE_ARN  can only push images, main branch only
+#   AWS_APPLY_ROLE_ARN    can change the environment, only after the approval
+
+name: SentinelPay Security Gates
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Least privilege: every job starts read-only. A job that needs more asks for it itself.
+permissions:
+  contents: read
+
+# One run per branch at a time. Pull-request runs are replaced by newer ones;
+# runs on main are never cancelled half-way through an apply.
+concurrency:
+  group: sentinelpay-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  TF_ROOT: infra/dev
+  OPA_POLICY_PATH: infra/policies/terraform
+
+  TF_VAR_project_name: ${{ vars.PROJECT_NAME }}
+  TF_VAR_environment: ${{ vars.ENVIRONMENT }}
+  TF_VAR_aws_region: ${{ vars.AWS_REGION }}
+  TF_VAR_vpc_cidr: ${{ vars.VPC_CIDR }}
+  TF_VAR_availability_zones: ${{ vars.AVAILABILITY_ZONES }}
+  TF_VAR_public_subnet_cidrs: ${{ vars.PUBLIC_SUBNET_CIDRS }}
+  TF_VAR_private_subnet_cidrs: ${{ vars.PRIVATE_SUBNET_CIDRS }}
+  TF_VAR_github_owner: ${{ vars.REPO_OWNER }}
+  TF_VAR_github_repo: ${{ vars.REPO_NAME }}
+  TF_VAR_github_branch: ${{ vars.REPO_BRANCH }}
+  TF_VAR_enable_nat_gateway: ${{ vars.ENABLE_NAT_GATEWAY }}
+  TF_VAR_enable_rds: ${{ vars.ENABLE_RDS }}
+  TF_VAR_enable_elasticache: ${{ vars.ENABLE_ELASTICACHE }}
+  TF_VAR_enable_execute_command: ${{ vars.ENABLE_EXECUTE_COMMAND }}
+  TF_VAR_payments_desired_count: ${{ vars.PAYMENTS_DESIRED_COUNT }}
+  TF_VAR_kyc_desired_count: ${{ vars.KYC_DESIRED_COUNT }}
+  TF_VAR_db_instance_class: ${{ vars.DB_INSTANCE_CLASS }}
+  TF_VAR_cache_node_type: ${{ vars.CACHE_NODE_TYPE }}
+  TF_VAR_waf_rate_limit: ${{ vars.WAF_RATE_LIMIT }}
+  TF_VAR_log_retention_days: ${{ vars.LOG_RETENTION_DAYS }}
+  TF_VAR_cpu_architecture: ${{ vars.CPU_ARCHITECTURE }}
+  TF_VAR_allowed_http_cidrs: ${{ vars.ALLOWED_HTTP_CIDRS }}
+  TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
+
+jobs:
+  gitleaks:
+    name: Gitleaks Secret Scan
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
+
+  semgrep:
+    name: Semgrep SAST Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Semgrep
+        run: |
+          python -m pip install --upgrade pip
+          pip install semgrep
+
+      - name: Run Semgrep
+        run: |
+          semgrep scan \
+            --config p/python \
+            --config p/secrets \
+            --config p/owasp-top-ten \
+            --severity ERROR \
+            --error \
+            --exclude ".terraform" \
+            --exclude "docs/scans" \
+            .
+
+  bandit:
+    name: Bandit Python Security Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Bandit
+        run: |
+          python -m pip install --upgrade pip
+          pip install bandit
+
+      - name: Run Bandit
+        run: |
+          bandit -r . \
+            -x "./.git,./.github,./.terraform,./infra/dev/.terraform,./docs/scans" \
+            -lll \
+            -iii
+
+  trivy_fs_iac:
+    name: Trivy Filesystem and IaC Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run Trivy filesystem scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+          skip-dirs: docs/scans,infra/dev/.terraform,.terraform
+          trivyignores: .trivyignore.yaml
+
+  iac_static_gates:
+    name: Checkov and tfsec IaC Gates
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python for Checkov
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Checkov
+        run: |
+          python -m pip install --upgrade pip
+          pip install checkov
+
+      - name: Run Checkov on Terraform code
+        run: |
+          checkov -d infra \
+            --framework terraform \
+            --quiet \
+            --soft-fail \
+            --hard-fail-on CRITICAL \
+
+
+      - name: Run tfsec on Terraform code
+        uses: aquasecurity/tfsec-action@b466648d6e39e7c75324f25d83891162a721f2d6 # v1.0.3
+        with:
+          working_directory: infra
+          soft_fail: false
+          additional_args: >- 
+            --minimum-severity CRITICAL
+            --exclude aws-ec2-no-public-egress-sgr,aws-elb-http-not-used
+
+  container_build_scan_sign:
+    name: Build, Scan and Sign Container Images
+    runs-on: ubuntu-latest
+    # Images are only published from main, after review. Pull requests never push to AWS.
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+    permissions:
+      contents: read
+      id-token: write
+
+    outputs:
+      payments_image: ${{ steps.image_names.outputs.payments_image }}
+      kyc_image: ${{ steps.image_names.outputs.kyc_image }}
+
+    env:
+      PAYMENTS_CONTEXT: ./services/payments-api
+      KYC_CONTEXT: ./services/kyc-api
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ vars.AWS_PUBLISH_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Confirm AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Log in to Amazon ECR
+        id: login_ecr
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2
+
+      - name: Prepare ECR image names
+        id: image_names
+        env:
+          ECR_REGISTRY: ${{ steps.login_ecr.outputs.registry }}
+        run: |
+          PAYMENTS_REPOSITORY=$(echo "${{ vars.PROJECT_NAME }}-${{ vars.ENVIRONMENT }}/payments-api" | tr '[:upper:]' '[:lower:]')
+          KYC_REPOSITORY=$(echo "${{ vars.PROJECT_NAME }}-${{ vars.ENVIRONMENT }}/kyc-api" | tr '[:upper:]' '[:lower:]')
+
+          echo "payments_repository=${PAYMENTS_REPOSITORY}" >> "$GITHUB_OUTPUT"
+          echo "kyc_repository=${KYC_REPOSITORY}" >> "$GITHUB_OUTPUT"
+
+          echo "payments_image=${ECR_REGISTRY}/${PAYMENTS_REPOSITORY}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "kyc_image=${ECR_REGISTRY}/${KYC_REPOSITORY}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Check the Terraform-managed repositories exist
+        run: |
+          # Repositories are created by Terraform (immutable tags, our own KMS key).
+          # The pipeline never creates them, so it never creates a weaker copy.
+          for REPO in "${{ steps.image_names.outputs.payments_repository }}" "${{ steps.image_names.outputs.kyc_repository }}"; do
+            aws ecr describe-repositories --repository-names "$REPO" --region "${{ env.AWS_REGION }}" > /dev/null \
+              || { echo "Repository $REPO does not exist. Run the first environment apply (Terraform creates it), then re-run."; exit 1; }
+          done
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build and push payments image to ECR
+        id: build_payments
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ env.PAYMENTS_CONTEXT }}
+          push: true
+          tags: ${{ steps.image_names.outputs.payments_image }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=SentinelPay payments API
+
+      - name: Build and push KYC image to ECR
+        id: build_kyc
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ env.KYC_CONTEXT }}
+          push: true
+          tags: ${{ steps.image_names.outputs.kyc_image }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=SentinelPay KYC API
+
+      - name: Trivy scan payments image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.image_names.outputs.payments_image }}
+          scanners: vuln,secret,misconfig
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+          
+
+      - name: Trivy scan KYC image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.image_names.outputs.kyc_image }}
+          scanners: vuln,secret,misconfig
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+         
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@ba7bc0a3fef59531c69a25acd34668d6d3fe6f22 # v4.1.0
+
+      - name: Sign payments image with Cosign keyless
+        run: |
+          cosign sign --yes "${{ steps.image_names.outputs.payments_image }}@${{ steps.build_payments.outputs.digest }}"
+
+      - name: Sign KYC image with Cosign keyless
+        run: |
+          cosign sign --yes "${{ steps.image_names.outputs.kyc_image }}@${{ steps.build_kyc.outputs.digest }}"
+
+  plan:
+    name: Terraform Plan and Policy Gate
+    runs-on: ubuntu-latest
+    needs:
+      - gitleaks
+      - semgrep
+      - bandit
+      - trivy_fs_iac
+      - iac_static_gates
+      - container_build_scan_sign
+
+    # The image job is skipped on pull requests, so a skipped job must not block the plan.
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      TF_VAR_payments_image_uri: ${{ needs.container_build_scan_sign.outputs.payments_image || 'placeholder' }}
+      TF_VAR_kyc_image_uri: ${{ needs.container_build_scan_sign.outputs.kyc_image || 'placeholder' }}
+
+    defaults:
+      run:
+        working-directory: ${{ env.TF_ROOT }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Configure AWS credentials using OIDC (read-only plan role)
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Confirm AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_wrapper: false
+
+      - name: Terraform format check
+        run: terraform fmt -check -recursive ..
+
+      - name: Terraform init
+        run: terraform init
+
+      - name: Terraform validate
+        run: terraform validate
+
+      - name: Terraform plan
+        run: terraform plan -lock-timeout=5m -out=tfplan
+
+      - name: Export Terraform plan to JSON
+        run: terraform show -json tfplan > tfplan.json
+
+      - name: Set up Python for Checkov
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Checkov CLI
+        run: |
+          python -m pip install --upgrade pip
+          pip install checkov
+
+      - name: Run Checkov on Terraform plan
+        run: |
+          checkov -f tfplan.json \
+            --framework terraform_plan \
+            --quiet \
+            --soft-fail \
+            --hard-fail-on CRITICAL
+
+      - name: Install Conftest
+        run: |
+          wget https://github.com/open-policy-agent/conftest/releases/download/v0.56.0/conftest_0.56.0_Linux_x86_64.tar.gz
+          tar xzf conftest_0.56.0_Linux_x86_64.tar.gz
+          sudo mv conftest /usr/local/bin/
+          conftest --version
+
+      - name: Run OPA policy checks
+        run: conftest test tfplan.json --policy ../policies/terraform --all-namespaces
+
+      # The plan that passed every check is saved and applied unchanged, so what was
+      # reviewed is exactly what gets built. The artifact is deleted after one day.
+      - name: Save the reviewed plan for the apply job
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: reviewed-terraform-plan
+          path: |
+            ${{ env.TF_ROOT }}/tfplan
+            ${{ env.TF_ROOT }}/.terraform.lock.hcl
+          include-hidden-files: true
+          retention-days: 1
+          if-no-files-found: error
+
+  apply:
+    name: Terraform Apply and ZAP Baseline
+    runs-on: ubuntu-latest
+    needs:
+      - plan
+
+    # Only a push to main can reach this job, and the production environment makes it
+    # wait for a human approval before it starts. Pull requests and manual runs never apply.
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    environment: production
+
+    permissions:
+      contents: read
+      id-token: write
+
+    defaults:
+      run:
+        working-directory: ${{ env.TF_ROOT }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Configure AWS credentials using OIDC (apply role)
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Confirm AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_wrapper: false
+
+      - name: Fetch the reviewed plan
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: reviewed-terraform-plan
+          path: ${{ env.TF_ROOT }}
+
+      - name: Terraform init
+        run: terraform init
+
+      - name: Terraform apply (the reviewed plan, unchanged)
+        run: terraform apply -lock-timeout=5m tfplan
+
+      - name: Get ALB URL for ZAP
+        id: zap_target
+        run: |
+          ALB_DNS=$(terraform output -raw alb_dns_name)
+          ALB_DNS="${ALB_DNS#http://}"
+          ALB_DNS="${ALB_DNS#https://}"
+          echo "url=http://${ALB_DNS}" >> "$GITHUB_OUTPUT"
+          echo "ZAP target: http://${ALB_DNS}"
+
+      - name: Wait for application endpoint
+        run: |
+          TARGET="${{ steps.zap_target.outputs.url }}"
+          for i in {1..30}; do
+            CODE=$(curl -s -o /dev/null -w "%{http_code}" "$TARGET/health" || true)
+            if [[ "$CODE" =~ ^(200|301|302|401|403|404)$ ]]; then
+              echo "Application endpoint is reachable with HTTP $CODE"
+              exit 0
+            fi
+            echo "Waiting for endpoint... attempt $i, HTTP $CODE"
+            sleep 20
+          done
+          echo "Application endpoint was not reachable in time."
+          exit 1
+
+      - name: Run ZAP baseline scan
+        uses: zaproxy/action-baseline@de8ad967d3548d44ef623df22cf95c3b0baf8b25 # v0.15.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          docker_name: ghcr.io/zaproxy/zaproxy:stable
+          target: ${{ steps.zap_target.outputs.url }}
+          cmd_options: '-a -I'
+          fail_action: false
+          allow_issue_writing: false
+          artifact_name: zap_baseline_report
+
+      - name: Record ZAP baseline result
+        if: always()
+        run: |
+          echo "ZAP baseline scan completed."
+          echo "Check the zap_baseline_report artifact for the full DAST report."

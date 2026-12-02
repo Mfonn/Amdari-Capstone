@@ -1,0 +1,168 @@
+                    
+                    
+┌──────────────────┐
+│ 11 Code Findings │
+└──────────────────┘
+                                                     
+  [36m[22m[24m  infra/modules/compute_edge/main.tf[0m
+    ❯❱ [1mterraform.aws.security.aws-ecr-mutable-image-tags.aws-ecr-mutable-image-tags[0m
+          [31m[1m[24m❰❰ Blocking ❱❱[0m
+          The ECR repository allows tag mutability. Image tags could be overwritten with compromised     
+          images. ECR images should be set to IMMUTABLE to prevent code injection through image mutation.
+          This can be done by setting `image_tag_mutability` to IMMUTABLE.                               
+          Details: https://sg.run/ZEeL                                                                   
+                                                                                                         
+           20┆ resource "aws_ecr_repository" "payments" {
+           21┆   name                 = "${local.name_prefix}/payments-api"
+           22┆   image_tag_mutability = "MUTABLE"
+           23┆   force_delete         = var.ecr_force_delete
+           24┆
+           25┆   image_scanning_configuration {
+           26┆     scan_on_push = true
+           27┆   }
+           28┆
+           29┆   encryption_configuration {
+             [hid 8 additional lines, adjust with --max-lines-per-finding] 
+           39┆ resource "aws_ecr_repository" "kyc" {
+           40┆   name                 = "${local.name_prefix}/kyc-api"
+           41┆   image_tag_mutability = "MUTABLE"
+           42┆   force_delete         = var.ecr_force_delete
+           43┆
+           44┆   image_scanning_configuration {
+           45┆     scan_on_push = true
+           46┆   }
+           47┆
+           48┆   encryption_configuration {
+             [hid 8 additional lines, adjust with --max-lines-per-finding] 
+   
+    ❯❱ [1mterraform.aws.security.aws-cloudwatch-log-group-unencrypted.aws-cloudwatch-log-group-unencrypted[0m
+          [31m[1m[24m❰❰ Blocking ❱❱[0m
+          By default, AWS CloudWatch Log Group is encrypted using AWS-managed keys. However, for added
+          security, it's recommended to configure your own AWS KMS encryption key to protect your log 
+          group in CloudWatch. You can either create a new aws_kms_key resource or use the ARN of an  
+          existing key in your AWS account to do so.                                                  
+          Details: https://sg.run/Pg6Y                                                                
+                                                                                                      
+          102┆ resource "aws_cloudwatch_log_group" "payments" {
+          103┆   name              = "/ecs/${local.name_prefix}/payments-api"
+          104┆   retention_in_days = var.log_retention_days
+          105┆
+          106┆   tags = merge(local.common_tags, {
+          107┆     Name = "${local.name_prefix}-payments-logs"
+          108┆   })
+          109┆ }
+            ⋮┆----------------------------------------
+          111┆ resource "aws_cloudwatch_log_group" "kyc" {
+          112┆   name              = "/ecs/${local.name_prefix}/kyc-api"
+          113┆   retention_in_days = var.log_retention_days
+          114┆
+          115┆   tags = merge(local.common_tags, {
+          116┆     Name = "${local.name_prefix}-kyc-logs"
+          117┆   })
+          118┆ }
+   
+    ❯❱ [1mterraform.aws.security.aws-elb-access-logs-not-enabled.aws-elb-access-logs-not-enabled[0m
+          [31m[1m[24m❰❰ Blocking ❱❱[0m
+          ELB has no logging. Missing logs can cause missing important event information.
+          Details: https://sg.run/Yrye                                                   
+                                                                                         
+          258┆ resource "aws_lb" "app" {
+          259┆   name               = "${local.name_prefix}-alb"
+          260┆   internal           = false
+          261┆   load_balancer_type = "application"
+          262┆
+          263┆   security_groups = [
+          264┆     aws_security_group.alb.id
+          265┆   ]
+          266┆
+          267┆   subnets = var.public_subnet_ids
+             [hid 9 additional lines, adjust with --max-lines-per-finding] 
+   
+    ❯❱ [1mterraform.aws.security.insecure-load-balancer-tls-version.insecure-load-balancer-tls-version[0m
+          [31m[1m[24m❰❰ Blocking ❱❱[0m
+          Detected an AWS load balancer with an insecure TLS version. TLS versions less than 1.2 are    
+          considered insecure because they can be broken. To fix this, set your `ssl_policy` to         
+          `"ELBSecurityPolicy-TLS13-1-2-Res-2021-06"`, or include a default action to redirect to HTTPS.
+          Details: https://sg.run/187G                                                                  
+                                                                                                        
+          331┆ protocol          = "HTTP"
+                                             
+  [36m[22m[24m  infra/modules/data/main.tf[0m
+    ❯❱ [1mterraform.aws.security.aws-db-instance-no-logging.aws-db-instance-no-logging[0m
+          [31m[1m[24m❰❰ Blocking ❱❱[0m
+          Database instance has no logging. Missing logs can cause missing important event information.
+          Details: https://sg.run/GyAp                                                                 
+                                                                                                       
+          117┆ resource "aws_db_instance" "postgres" {
+          118┆   count = var.enable_rds ? 1 : 0
+          119┆
+          120┆   identifier = "${local.name_prefix}-postgres"
+          121┆
+          122┆   engine         = "postgres"
+          123┆   engine_version = "16"
+          124┆   instance_class = var.db_instance_class
+          125┆
+          126┆   db_name  = var.db_name
+             [hid 24 additional lines, adjust with --max-lines-per-finding] 
+                                                         
+  [36m[22m[24m  infra/modules/detection_policy/main.tf[0m
+    ❯❱ [1mterraform.aws.security.aws-cloudtrail-encrypted-with-cmk.aws-cloudtrail-encrypted-with-cmk[0m
+          [31m[1m[24m❰❰ Blocking ❱❱[0m
+          Ensure CloudTrail logs are encrypted at rest using KMS CMKs. CMKs gives you control over the
+          encryption key in terms of access and rotation.                                             
+          Details: https://sg.run/38kr                                                                
+                                                                                                      
+          234┆ resource "aws_cloudtrail" "main" {
+          235┆   count = var.enable_cloudtrail ? 1 : 0
+          236┆
+          237┆   name                          = local.cloudtrail_name
+          238┆   s3_bucket_name                = aws_s3_bucket.cloudtrail_logs[0].bucket
+          239┆   include_global_service_events = true
+          240┆   is_multi_region_trail         = true
+          241┆   enable_log_file_validation    = true
+          242┆
+          243┆   event_selector {
+             [hid 12 additional lines, adjust with --max-lines-per-finding] 
+                                                
+  [36m[22m[24m  infra/modules/network/main.tf[0m
+    ❯❱ [1mterraform.aws.security.aws-subnet-has-public-ip-address.aws-subnet-has-public-ip-address[0m
+          [31m[1m[24m❰❰ Blocking ❱❱[0m
+          Resources in the AWS subnet are assigned a public IP address. Resources should not be exposed on
+          the public internet, but should have access limited to consumers required for the function of   
+          your application. Set `map_public_ip_on_launch` to false so that resources are not publicly-    
+          accessible.                                                                                     
+          Details: https://sg.run/XJZw                                                                    
+                                                                                                          
+           29┆ resource "aws_subnet" "public" {
+           30┆   count = length(var.public_subnet_cidrs)
+           31┆
+           32┆   vpc_id                  = aws_vpc.main.id
+           33┆   cidr_block              = var.public_subnet_cidrs[count.index]
+           34┆   availability_zone       = var.availability_zones[count.index]
+           35┆   map_public_ip_on_launch = true
+           36┆
+           37┆   tags = merge(local.common_tags, {
+           38┆     Name = "${local.name_prefix}-public-${count.index + 1}"
+             [hid 3 additional lines, adjust with --max-lines-per-finding] 
+                                              
+  [36m[22m[24m  services/kyc-api/Dockerfile[0m
+   ❯❯❱ [1mdockerfile.security.missing-user.missing-user[0m
+          [31m[1m[24m❰❰ Blocking ❱❱[0m
+          By not specifying a USER, a program in the container may run as 'root'. This is a security  
+          hazard. If an attacker can control a process running as root, they may have control over the
+          container. Ensure that the last USER in a Dockerfile is a USER other than 'root'.           
+          Details: https://sg.run/Gbvn                                                                
+                                                                                                      
+           [32m▶▶┆ Autofix ▶ [0mUSER non-root CMD ["python", "-m", "app.main"]
+           12┆ CMD ["python", "-m", "app.main"]
+                                                   
+  [36m[22m[24m  services/payments-api/Dockerfile[0m
+   ❯❯❱ [1mdockerfile.security.missing-user.missing-user[0m
+          [31m[1m[24m❰❰ Blocking ❱❱[0m
+          By not specifying a USER, a program in the container may run as 'root'. This is a security  
+          hazard. If an attacker can control a process running as root, they may have control over the
+          container. Ensure that the last USER in a Dockerfile is a USER other than 'root'.           
+          Details: https://sg.run/Gbvn                                                                
+                                                                                                      
+           [32m▶▶┆ Autofix ▶ [0mUSER non-root CMD ["python", "-m", "app.main"]
+           12┆ CMD ["python", "-m", "app.main"]
